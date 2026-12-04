@@ -265,6 +265,9 @@ fn the_kern_fast_path_matches_harfrust() {
         let mut font_system = configured(false, true);
         let actual = shape_all(&mut font_system, &cases);
         assert_same(&expected, &actual, &cases);
+        // The first pass learns its pairs from harfrust; the second puts them together.
+        let again = shape_all(&mut font_system, &cases);
+        assert_same(&expected, &again, &cases);
 
         let (taken, declined) = font_system.kern_fast_path_counts();
         println!("fast path took {taken} runs and sent {declined} to harfrust");
