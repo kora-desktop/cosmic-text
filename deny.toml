@@ -206,6 +206,8 @@ deny = [
 skip = [
     { name = "bitflags" },
     { name = "syn" },
+    # syntect reaches hashbrown 0.17 through indexmap; we use 0.16.
+    { name = "hashbrown" },
 
     # These three are from swash being on an older version of skrifa than harfrust and ourselves
     { name = "font-types" },

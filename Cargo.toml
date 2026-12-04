@@ -35,7 +35,7 @@ sys-locale = { version = "0.3.2", optional = true }
 unicode-linebreak = "0.1.5"
 unicode-script = "0.5.8"
 unicode-segmentation = "1.12.0"
-web-time = "1.1"
+web-time = { version = "1.1", optional = true }
 
 [dependencies.swash]
 version = "0.2.6"
@@ -65,6 +65,7 @@ std = [
     "swash?/std",
     "sys-locale",
     "unicode-bidi/std",
+    "dep:web-time",
 ]
 vi = ["modit", "syntect", "cosmic_undo_2"]
 wasm-web = ["sys-locale?/js"]
