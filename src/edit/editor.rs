@@ -9,12 +9,29 @@ use core::cmp;
 use core::time::Duration;
 
 use unicode_segmentation::UnicodeSegmentation;
+#[cfg(feature = "std")]
 use web_time::Instant;
 
 use crate::{
     Action, Attrs, AttrsList, BorrowedWithFontSystem, BufferLine, BufferRef, Change, ChangeItem,
     Color, Cursor, Edit, FontSystem, LayoutRun, LineEnding, LineIter, Renderer, Selection, Shaping,
 };
+
+/// Without std there is no clock, so no_std edits are never timed out.
+#[cfg(not(feature = "std"))]
+#[derive(Clone, Copy, Debug)]
+struct Instant;
+
+#[cfg(not(feature = "std"))]
+impl Instant {
+    fn now() -> Self {
+        Self
+    }
+
+    fn duration_since(self, _earlier: Self) -> Duration {
+        Duration::ZERO
+    }
+}
 
 /// Debounce timeout for grouping edits - if user pauses longer than this, start new undo group
 const UNDO_DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(500);
