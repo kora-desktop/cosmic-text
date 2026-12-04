@@ -19,7 +19,7 @@ use crate::{
 
 /// Without std there is no clock, so no_std edits are never timed out.
 #[cfg(not(feature = "std"))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Instant;
 
 #[cfg(not(feature = "std"))]
