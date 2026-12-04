@@ -8,8 +8,10 @@
 //! proves that of a run, the run's glyphs are its characters' nominal glyphs, and
 //! each glyph's position is its own plus what its pair with the next glyph and its
 //! pair with the previous one add. Both come from harfrust itself: each character
-//! is shaped once on its own, and each pair once, per font, so this path gives what
-//! harfrust gives.
+//! is shaped once on its own, the first time a run holds it, and a run with a pair
+//! not seen yet is shaped by harfrust, which teaches this path its pairs. A pair
+//! seen again in such a run must add the same, so this path gives what harfrust
+//! gives.
 //!
 //! The proof reads the font's GSUB and GPOS with `skrifa`, the parser harfrust is
 //! built on, over every lookup harfrust could apply to Latin or script-less text.
@@ -169,9 +171,12 @@ impl KernTables {
         attrs: &Attrs,
         latin: bool,
     ) -> (String, Vec<String>) {
-        let Some(table) = self.table(plans, font, attrs.weight, &attrs.font_features, latin) else {
+        let Some(table) = self.table(font, attrs.weight, &attrs.font_features, latin) else {
             return (String::new(), Vec::new());
         };
+        for slot in slots(table.candidates) {
+            table.check(plans, font, slot);
+        }
         let chars = slots(table.chars).map(character).collect();
         let pairs = slots(table.chars)
             .flat_map(|a| {
@@ -202,22 +207,44 @@ impl KernTables {
 
         // harfrust gives a run the script of its first letter, and none without one.
         let latin = text.iter().any(u8::is_ascii_alphabetic);
-        let Some(table) = self.table(plans, font, attrs.weight, &attrs.font_features, latin) else {
+        let Some(table) = self.table(font, attrs.weight, &attrs.font_features, latin) else {
             return false;
         };
-        if used & !table.chars != 0 {
+        if used & !table.candidates != 0 {
             return false;
         }
+        if !slots(used).all(|slot| table.check(plans, font, slot)) {
+            return false;
+        }
+        let mut known = true;
         for (a, b) in chars().zip(chars().skip(1)) {
             if !table.allowed(a, b) {
                 return false;
             }
-            if table.rows & (1 << a | 1 << b) == 0 && !table.fill_row(plans, font, a) {
-                return false;
-            }
+            known &= table.known(a, b);
         }
 
         let glyph_start = glyphs.len();
+        if !known {
+            let run: Vec<usize> = chars().collect();
+            let Some(shaped) = table.learn(plans, font, &run) else {
+                return false;
+            };
+            for (i, (glyph_id, [x_advance, _, x_offset, y_offset])) in
+                shaped.into_iter().enumerate()
+            {
+                glyphs.push(ShapeGlyph::shaped(
+                    font,
+                    attrs_list,
+                    start_run + i,
+                    end_run,
+                    glyph_id,
+                    [x_advance, 0, x_offset, y_offset],
+                ));
+            }
+            set_cluster_ends(&mut glyphs[glyph_start..], false);
+            return true;
+        }
         let mut prev: Option<usize> = None;
         let mut nexts = chars().skip(1);
         for (i, this) in chars().enumerate() {
@@ -250,7 +277,6 @@ impl KernTables {
 
     fn table(
         &mut self,
-        plans: &mut ShapePlans,
         font: &Font,
         weight: fontdb::Weight,
         features: &FontFeatures,
@@ -269,12 +295,12 @@ impl KernTables {
                     self.tables.remove(0);
                 }
                 self.tables
-                    .push(KernTable::new(plans, font, weight, features.clone(), latin));
+                    .push(KernTable::new(font, weight, features.clone(), latin));
                 self.tables.len() - 1
             }
         };
         let table = &mut self.tables[index];
-        (table.chars != 0).then_some(table)
+        (table.candidates != 0).then_some(table)
     }
 }
 
@@ -287,15 +313,19 @@ struct KernTable {
     /// Positioned by a legacy `kern` table, which splits each pair's value
     /// between both glyphs, rather than by GPOS, which adjusts the first.
     legacy: bool,
-    /// The characters this table shapes. Zero when it shapes none.
+    /// The characters the font's tables allow. Zero when it shapes none.
+    candidates: u128,
+    /// The candidates shaped on their own so far, and those of them this table
+    /// shapes.
+    checked: u128,
     chars: u128,
     /// For each character, the characters that may not follow it.
     forbidden: [u128; SLOTS],
     glyphs: [u16; SLOTS],
     /// Each character's advance and offsets on its own, in font units.
     base: [[i32; 3]; SLOTS],
-    /// The characters whose pairs with every other character are known.
-    rows: u128,
+    /// For each character, the characters whose pair after it is known.
+    known: [u128; SLOTS],
     /// An index into `deltas` for each ordered pair of characters.
     pairs: Vec<u16>,
     /// What a pair adds to its first glyph's advance and offsets, then to its
@@ -309,30 +339,26 @@ impl core::fmt::Debug for KernTable {
         f.debug_struct("KernTable")
             .field("font_id", &self.font_id)
             .field("latin", &self.latin)
-            .field("chars", &self.chars)
+            .field("candidates", &self.candidates)
             .finish_non_exhaustive()
     }
 }
 
 impl KernTable {
-    fn new(
-        plans: &mut ShapePlans,
-        font: &Font,
-        weight: fontdb::Weight,
-        features: FontFeatures,
-        latin: bool,
-    ) -> Self {
+    fn new(font: &Font, weight: fontdb::Weight, features: FontFeatures, latin: bool) -> Self {
         let mut table = Self {
             font_id: font.id(),
             weight,
             features,
             latin,
             legacy: false,
+            candidates: 0,
+            checked: 0,
             chars: 0,
             forbidden: [0; SLOTS],
             glyphs: [0; SLOTS],
             base: [[0; 3]; SLOTS],
-            rows: 0,
+            known: [0; SLOTS],
             pairs: Vec::new(),
             deltas: Vec::new(),
             delta_index: HashMap::default(),
@@ -346,31 +372,13 @@ impl KernTable {
         table.legacy = proof.legacy;
         table.forbidden = proof.forbidden;
         // Without a script, a run holds no letters.
-        let candidates = if latin {
+        table.candidates = if latin {
             proof.chars
         } else {
             slots(proof.chars)
                 .filter(|&slot| !character(slot).is_ascii_alphabetic())
                 .fold(0, |set, slot| set | 1 << slot)
         };
-
-        // Each character on its own gives its glyph and unkerned position.
-        let charmap = font_ref.charmap();
-        for slot in slots(candidates) {
-            let Some(shaped) = table.shape(plans, font, &[slot]) else {
-                continue;
-            };
-            let [(glyph_id, [x_advance, y_advance, x_offset, y_offset])] = shaped[..] else {
-                continue;
-            };
-            let nominal = charmap.map(character(slot)).map(|glyph| glyph.to_u32());
-            if glyph_id == 0 || nominal != Some(u32::from(glyph_id)) || y_advance != 0 {
-                continue;
-            }
-            table.glyphs[slot] = glyph_id;
-            table.base[slot] = [x_advance, x_offset, y_offset];
-            table.chars |= 1 << slot;
-        }
         table.pairs = vec![0; SLOTS * SLOTS];
         table.deltas = vec![[0; 6]];
         table.delta_index.insert([0; 6], 0);
@@ -387,6 +395,31 @@ impl KernTable {
 
     fn allowed(&self, first: usize, second: usize) -> bool {
         self.forbidden[first] & 1 << second == 0
+    }
+
+    fn known(&self, first: usize, second: usize) -> bool {
+        self.known[first] & 1 << second != 0
+    }
+
+    /// Whether this table shapes `slot`, a candidate, which the first ask learns
+    /// by shaping it on its own: its glyph and unkerned position.
+    fn check(&mut self, plans: &mut ShapePlans, font: &Font, slot: usize) -> bool {
+        if self.checked & 1 << slot == 0 {
+            self.checked |= 1 << slot;
+            let shaped = self.shape(plans, font, &[slot]);
+            let nominal = font
+                .font_ref()
+                .and_then(|font_ref| font_ref.charmap().map(character(slot)))
+                .map(|glyph| glyph.to_u32());
+            if let Some([(glyph_id, [x_advance, 0, x_offset, y_offset])]) = shaped.as_deref() {
+                if *glyph_id != 0 && nominal == Some(u32::from(*glyph_id)) {
+                    self.glyphs[slot] = *glyph_id;
+                    self.base[slot] = [*x_advance, *x_offset, *y_offset];
+                    self.chars |= 1 << slot;
+                }
+            }
+        }
+        self.chars & 1 << slot != 0
     }
 
     /// Shapes `text` as a run with this table's script and features is shaped,
@@ -429,89 +462,71 @@ impl KernTable {
         self.deltas[usize::from(self.pairs[first * SLOTS + second])]
     }
 
-    /// Learns every allowed pair `slot` is in. Where both orders are allowed it
-    /// shapes `slot` around each character in turn, `a b a c a ... a`, and each
-    /// remaining pair on its own. Returns false, and disables the table, if what
-    /// comes back is not the sum of independent pairs.
-    fn fill_row(&mut self, plans: &mut ShapePlans, font: &Font, slot: usize) -> bool {
-        let mut runs = vec![vec![slot]];
-        for other in slots(self.chars) {
-            match (self.allowed(slot, other), self.allowed(other, slot)) {
-                (true, true) => runs[0].extend([other, slot]),
-                (true, false) => runs.push(vec![slot, other]),
-                (false, true) => runs.push(vec![other, slot]),
-                (false, false) => {}
-            }
-        }
-
-        let mut learned: HashMap<(usize, usize), [Option<[i32; 3]>; 2]> = HashMap::default();
-        let consistent = runs.iter().all(|run| {
-            let Some(shaped) = self.shape(plans, font, run) else {
-                return false;
-            };
-            for (k, (&this, (glyph_id, [x_advance, y_advance, x_offset, y_offset]))) in
-                run.iter().zip(shaped).enumerate()
-            {
-                if glyph_id != self.glyphs[this] || y_advance != 0 {
-                    return false;
-                }
-                let base = self.base[this];
-                let d = [x_advance - base[0], x_offset - base[1], y_offset - base[2]];
-                // What this glyph owes to its pair with the next glyph, and to its pair
-                // with the previous one.
-                let (to_next, from_prev) = if self.legacy {
-                    // A legacy kern moves the second glyph's advance and offset alike.
-                    if d[2] != 0 {
-                        return false;
-                    }
-                    ([d[0] - d[1], 0, 0], [d[1], d[1], 0])
-                } else {
-                    (d, [0, 0, 0])
-                };
-                let halves = [
-                    (k.checked_sub(1).map(|p| (run[p], this)), from_prev, 1),
-                    (run.get(k + 1).map(|&n| (this, n)), to_next, 0),
-                ];
-                for (pair, part, half) in halves {
-                    match pair {
-                        None if part != [0, 0, 0] => return false,
-                        None => {}
-                        Some(pair) => {
-                            let known = &mut learned.entry(pair).or_default()[half];
-                            if known.is_some_and(|known| known != part) {
-                                return false;
-                            }
-                            *known = Some(part);
-                        }
-                    }
-                }
-            }
-            true
-        });
-
-        let consistent = consistent
-            && learned.into_iter().all(|((first, second), [head, tail])| {
-                let (Some(head), Some(tail)) = (head, tail) else {
-                    return false;
-                };
-                let delta = [head[0], head[1], head[2], tail[0], tail[1], tail[2]];
-                let known = self.rows & (1 << first | 1 << second) != 0;
-                if known && self.delta(first, second) != delta {
-                    return false;
-                }
-                let Some(index) = self.intern(delta) else {
-                    return false;
-                };
-                self.pairs[first * SLOTS + second] = index;
-                true
-            });
-
-        if consistent {
-            self.rows |= 1 << slot;
-        } else {
+    /// Shapes `run`, whose characters this table shapes and whose pairs are all
+    /// allowed, and learns its pairs from what harfrust gives. Returns nothing, and
+    /// disables the table, if that is not its glyphs moved by independent pairs:
+    /// a pair that adds what it added before, and nothing at the run's ends.
+    fn learn(
+        &mut self,
+        plans: &mut ShapePlans,
+        font: &Font,
+        run: &[usize],
+    ) -> Option<Vec<(u16, [i32; 4])>> {
+        let learned = self
+            .shape(plans, font, run)
+            .filter(|shaped| self.learn_pairs(run, shaped));
+        if learned.is_none() {
+            self.candidates = 0;
             self.chars = 0;
         }
-        consistent
+        learned
+    }
+
+    fn learn_pairs(&mut self, run: &[usize], shaped: &[(u16, [i32; 4])]) -> bool {
+        // What each glyph owes to its pair with the next glyph, and to its pair
+        // with the previous one.
+        let mut parts = Vec::with_capacity(run.len());
+        for (&this, &(glyph_id, [x_advance, y_advance, x_offset, y_offset])) in
+            run.iter().zip(shaped)
+        {
+            if glyph_id != self.glyphs[this] || y_advance != 0 {
+                return false;
+            }
+            let base = self.base[this];
+            let d = [x_advance - base[0], x_offset - base[1], y_offset - base[2]];
+            parts.push(if self.legacy {
+                // A legacy kern moves the second glyph's advance and offset alike.
+                if d[2] != 0 {
+                    return false;
+                }
+                ([d[0] - d[1], 0, 0], [d[1], d[1], 0])
+            } else {
+                (d, [0, 0, 0])
+            });
+        }
+        let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+            return false;
+        };
+        if first.1 != [0, 0, 0] || last.0 != [0, 0, 0] {
+            return false;
+        }
+        for (k, pair) in run.windows(2).enumerate() {
+            let (head, tail) = (parts[k].0, parts[k + 1].1);
+            let delta = [head[0], head[1], head[2], tail[0], tail[1], tail[2]];
+            let (first, second) = (pair[0], pair[1]);
+            if self.known(first, second) {
+                if self.delta(first, second) != delta {
+                    return false;
+                }
+                continue;
+            }
+            let Some(index) = self.intern(delta) else {
+                return false;
+            };
+            self.pairs[first * SLOTS + second] = index;
+            self.known[first] |= 1 << second;
+        }
+        true
     }
 
     fn intern(&mut self, delta: [i32; 6]) -> Option<u16> {
