@@ -634,6 +634,15 @@ impl Advance {
 }
 
 impl ShapeGlyph {
+    /// Takes the paint attributes of `attrs`: those that change neither shape nor layout.
+    fn repaint(&mut self, attrs: &Attrs) {
+        self.color_opt = attrs.color_opt;
+        self.metadata = attrs.metadata;
+        self.underline_opt = attrs.underline_opt;
+        self.strikethrough_opt = attrs.strikethrough_opt;
+        self.background_opt = attrs.background_opt;
+    }
+
     /// A glyph of `font` for the text from `range.start`, in em units, with the
     /// attributes it is shaped with.
     fn new(
@@ -1320,6 +1329,19 @@ impl VisualLine {
 }
 
 impl ShapeLine {
+    /// Repaints every glyph from `attrs_list`, which must shape like the list the line
+    /// was built with ([`AttrsList::shapes_like`]). The ellipsis keeps its paint, as it
+    /// does when the line is rebuilt.
+    pub(crate) fn repaint(&mut self, attrs_list: &AttrsList) {
+        for span in &mut self.spans {
+            for word in &mut span.words {
+                for glyph in &mut word.glyphs {
+                    glyph.repaint(&attrs_list.get_span(glyph.start));
+                }
+            }
+        }
+    }
+
     /// Creates an empty line.
     ///
     /// The returned line is in an invalid state until [`Self::build_in_buffer`] is called.

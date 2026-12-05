@@ -307,6 +307,37 @@ pub struct Attrs<'a> {
     pub background_opt: Option<Color>,
 }
 
+impl Attrs<'_> {
+    /// Whether text in `self` and `other` shapes and lays out the same: they differ
+    /// at most in paint (color, metadata, decorations, background).
+    pub(crate) fn shapes_like(&self, other: &Attrs) -> bool {
+        // Destructured so a new attribute has to be sorted into paint or shaping here.
+        let Attrs {
+            color_opt: _,
+            family,
+            stretch,
+            style,
+            weight,
+            metadata: _,
+            cache_key_flags,
+            metrics_opt,
+            letter_spacing_opt,
+            font_features,
+            underline_opt: _,
+            strikethrough_opt: _,
+            background_opt: _,
+        } = self;
+        *family == other.family
+            && *stretch == other.stretch
+            && *style == other.style
+            && *weight == other.weight
+            && *cache_key_flags == other.cache_key_flags
+            && *metrics_opt == other.metrics_opt
+            && *letter_spacing_opt == other.letter_spacing_opt
+            && *font_features == other.font_features
+    }
+}
+
 impl<'a> Attrs<'a> {
     /// Create a new set of attributes with sane defaults
     ///
@@ -561,6 +592,23 @@ impl AttrsList {
             .get(&index)
             .map(|v| v.as_attrs())
             .unwrap_or(self.defaults.as_attrs())
+    }
+
+    /// Whether every byte has attributes in `other` that shape like its attributes
+    /// here, so a line shaped with `self` only needs repainting for `other`.
+    pub fn shapes_like(&self, other: &Self) -> bool {
+        // Attributes only change at span boundaries, so checking each covers every byte.
+        self.defaults
+            .as_attrs()
+            .shapes_like(&other.defaults.as_attrs())
+            && core::iter::once(0)
+                .chain(
+                    self.spans
+                        .iter()
+                        .chain(other.spans.iter())
+                        .flat_map(|(range, _)| [range.start, range.end]),
+                )
+                .all(|index| self.get_span(index).shapes_like(&other.get_span(index)))
     }
 
     /// Split attributes list at an offset
