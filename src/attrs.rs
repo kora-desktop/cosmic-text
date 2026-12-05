@@ -506,14 +506,25 @@ impl AttrsOwned {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct AttrsList {
     defaults: AttrsOwned,
+    /// The hash of `defaults`, which every shaped run looks up.
+    defaults_hash: u64,
     pub(crate) spans: RangeMap<usize, AttrsOwned>,
+}
+
+/// The hash of `attrs` that [`crate::ShapeRunCache`] keys runs by.
+pub(crate) fn attrs_hash(attrs: &AttrsOwned) -> u64 {
+    let mut hasher = rustc_hash::FxHasher::default();
+    attrs.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl AttrsList {
     /// Create a new attributes list with a set of default [Attrs]
     pub fn new(defaults: &Attrs) -> Self {
+        let defaults = AttrsOwned::new(defaults);
         Self {
-            defaults: AttrsOwned::new(defaults),
+            defaults_hash: attrs_hash(&defaults),
+            defaults,
             spans: RangeMap::new(),
         }
     }
@@ -526,6 +537,11 @@ impl AttrsList {
     /// The default attributes, without cloning them.
     pub(crate) const fn defaults_owned(&self) -> &AttrsOwned {
         &self.defaults
+    }
+
+    /// The hash of the default attributes, as `attrs_hash` gives it.
+    pub(crate) const fn defaults_hash(&self) -> u64 {
+        self.defaults_hash
     }
 
     /// Get the current attribute spans
@@ -557,6 +573,9 @@ impl AttrsList {
     ///
     /// This returns a span that contains the index
     pub fn get_span(&self, index: usize) -> Attrs<'_> {
+        if self.spans.is_empty() {
+            return self.defaults.as_attrs();
+        }
         self.spans
             .get(&index)
             .map(|v| v.as_attrs())
@@ -604,6 +623,7 @@ impl AttrsList {
     /// Resets the attributes with new defaults.
     pub(crate) fn reset(mut self, default: &Attrs) -> Self {
         self.defaults = AttrsOwned::new(default);
+        self.defaults_hash = attrs_hash(&self.defaults);
         self.spans.clear();
         self
     }
