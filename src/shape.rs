@@ -1007,6 +1007,26 @@ impl ShapeWord {
     }
 }
 
+/// Whether every character of `line` resolves to level 0 in a single left-to-right
+/// paragraph, so shaping can skip the bidi analysis. Without a strong right-to-left
+/// letter, Arabic digit, explicit embedding or isolate, or paragraph separator, rules W7
+/// and N1 resolve digits and neutrals to left-to-right as well.
+fn is_plain_ltr(line: &str) -> bool {
+    use unicode_bidi::BidiClass::{AL, AN, B, FSI, LRE, LRI, LRO, PDF, PDI, R, RLE, RLI, RLO};
+    if line.is_ascii() {
+        // ASCII's only bidi classes outside L, EN, ES, ET, CS, WS, S, BN and ON are the separators.
+        return !line
+            .bytes()
+            .any(|b| matches!(b, b'\n' | b'\r' | 0x1C..=0x1E));
+    }
+    !line.chars().any(|c| {
+        matches!(
+            unicode_bidi::bidi_class(c),
+            R | AL | AN | B | LRE | LRO | RLE | RLO | PDF | LRI | RLI | FSI | PDI
+        )
+    })
+}
+
 /// A shaped span (for bidirectional processing)
 #[derive(Clone, Debug)]
 pub struct ShapeSpan {
@@ -1372,63 +1392,34 @@ impl ShapeLine {
         cached_spans.clear();
         cached_spans.extend(spans.drain(..).rev());
 
-        let bidi = unicode_bidi::BidiInfo::new(line, None);
-        let rtl = if bidi.paragraphs.is_empty() {
+        let rtl = if is_plain_ltr(line) {
+            // The bidi pass would find one left-to-right paragraph at one level: one span.
+            if !line.is_empty() {
+                let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
+                span.build(
+                    font_system,
+                    line,
+                    attrs_list,
+                    0..line.len(),
+                    false,
+                    unicode_bidi::Level::ltr(),
+                    shaping,
+                );
+                spans.push(span);
+            }
             false
         } else {
-            bidi.paragraphs[0].level.is_rtl()
-        };
-
-        log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
-
-        for para_info in &bidi.paragraphs {
-            let line_rtl = para_info.level.is_rtl();
-            assert_eq!(line_rtl, rtl);
-
-            let line_range = para_info.range.clone();
-            let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para_info));
-
-            // Find consecutive level runs. We use this to create Spans.
-            // Each span is a set of characters with equal levels.
-            let mut start = line_range.start;
-            let mut run_level = levels[start];
-            spans.reserve(line_range.end - start + 1);
-
-            for (i, &new_level) in levels
-                .iter()
-                .enumerate()
-                .take(line_range.end)
-                .skip(start + 1)
-            {
-                if new_level != run_level {
-                    // End of the previous run, start of a new one.
-                    let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
-                    span.build(
-                        font_system,
-                        line,
-                        attrs_list,
-                        start..i,
-                        line_rtl,
-                        run_level,
-                        shaping,
-                    );
-                    spans.push(span);
-                    start = i;
-                    run_level = new_level;
-                }
-            }
-            let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
-            span.build(
+            Self::build_bidi_spans(
                 font_system,
                 line,
                 attrs_list,
-                start..line_range.end,
-                line_rtl,
-                run_level,
                 shaping,
-            );
-            spans.push(span);
-        }
+                &mut spans,
+                &mut cached_spans,
+            )
+        };
+
+        log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
 
         // Adjust for tabs
         let mut x = 0.0;
@@ -1502,6 +1493,74 @@ impl ShapeLine {
 
         // Return the buffer for later reuse.
         font_system.shape_buffer.spans = cached_spans;
+    }
+
+    /// Splits `line` into runs of one bidi level and shapes each into `spans`, returning
+    /// whether the line is right-to-left.
+    fn build_bidi_spans(
+        font_system: &mut FontSystem,
+        line: &str,
+        attrs_list: &AttrsList,
+        shaping: Shaping,
+        spans: &mut Vec<ShapeSpan>,
+        cached_spans: &mut Vec<ShapeSpan>,
+    ) -> bool {
+        let bidi = unicode_bidi::BidiInfo::new(line, None);
+        let rtl = if bidi.paragraphs.is_empty() {
+            false
+        } else {
+            bidi.paragraphs[0].level.is_rtl()
+        };
+
+        for para_info in &bidi.paragraphs {
+            let line_rtl = para_info.level.is_rtl();
+            assert_eq!(line_rtl, rtl);
+
+            let line_range = para_info.range.clone();
+            let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para_info));
+
+            // Find consecutive level runs. We use this to create Spans.
+            // Each span is a set of characters with equal levels.
+            let mut start = line_range.start;
+            let mut run_level = levels[start];
+            spans.reserve(line_range.end - start + 1);
+
+            for (i, &new_level) in levels
+                .iter()
+                .enumerate()
+                .take(line_range.end)
+                .skip(start + 1)
+            {
+                if new_level != run_level {
+                    // End of the previous run, start of a new one.
+                    let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
+                    span.build(
+                        font_system,
+                        line,
+                        attrs_list,
+                        start..i,
+                        line_rtl,
+                        run_level,
+                        shaping,
+                    );
+                    spans.push(span);
+                    start = i;
+                    run_level = new_level;
+                }
+            }
+            let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
+            span.build(
+                font_system,
+                line,
+                attrs_list,
+                start..line_range.end,
+                line_rtl,
+                run_level,
+                shaping,
+            );
+            spans.push(span);
+        }
+        rtl
     }
 
     // A modified version of first part of unicode_bidi::bidi_info::visual_run
@@ -3115,5 +3174,90 @@ impl ShapeLine {
         scratch.visual_lines.append(&mut cached_visual_lines);
         scratch.cached_visual_lines = cached_visual_lines;
         scratch.glyph_sets = cached_glyph_sets;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_plain_ltr, ShapeLine};
+    use alloc::string::String;
+
+    /// What the bidi pass in `ShapeLine::build` would resolve: `Some(levels)` for one paragraph.
+    fn bidi_levels(line: &str) -> Option<alloc::vec::Vec<unicode_bidi::Level>> {
+        let bidi = unicode_bidi::BidiInfo::new(line, None);
+        match bidi.paragraphs.as_slice() {
+            [para] => Some(ShapeLine::adjust_levels(&unicode_bidi::Paragraph::new(
+                &bidi, para,
+            ))),
+            _ => None,
+        }
+    }
+
+    fn assert_one_ltr_run(line: &str) {
+        let levels = bidi_levels(line).unwrap_or_else(|| panic!("{line:?}: not one paragraph"));
+        assert!(
+            levels.iter().all(|l| *l == unicode_bidi::Level::ltr()),
+            "{line:?} has a non-zero level"
+        );
+    }
+
+    #[test]
+    fn plain_ltr_lines_resolve_to_one_level_zero_run() {
+        for line in [
+            "Hello, world!",
+            "  leading and trailing  \t",
+            "1 + 2 = 3, 4.5% $6 #7 -8",
+            "(brackets) [and] {braces} <tags>",
+            "\u{7}\u{1F}\u{0B}\u{7F}controls",
+            "caf\u{e9} na\u{ef}ve \u{fc}ber \u{e7}a",
+            "\u{301}leading combining mark",
+            "\u{65e5}\u{672c}\u{8a9e} \u{d55c}\u{ad6d}\u{c5b4} \u{1F600} emoji",
+            "\u{2028} line separator, no-break\u{a0}space",
+        ] {
+            assert!(is_plain_ltr(line), "{line:?}");
+            assert_one_ltr_run(line);
+        }
+        assert!(is_plain_ltr(""));
+        assert!(unicode_bidi::BidiInfo::new("", None).paragraphs.is_empty());
+    }
+
+    #[test]
+    fn every_plain_ltr_char_resolves_to_level_zero() {
+        // Each accepted char between digits and neutrals, in strings of 256 chars.
+        let mut line = String::new();
+        let mut count = 0;
+        for c in (0..=0x10FFFF).filter_map(char::from_u32) {
+            let mut buf = [0; 4];
+            if !is_plain_ltr(c.encode_utf8(&mut buf)) {
+                continue;
+            }
+            line.push(c);
+            line.push_str("1 ");
+            line.push(c);
+            line.push('.');
+            count += 1;
+            if count % 256 == 0 {
+                assert_one_ltr_run(&line);
+                line.clear();
+            }
+        }
+        assert_one_ltr_run(&line);
+    }
+
+    #[test]
+    fn other_lines_take_the_bidi_pass() {
+        for line in [
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd}",
+            "abc \u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629}",
+            "digits \u{661}\u{662}",
+            "\u{202b}embedded\u{202c}",
+            "\u{2067}isolate\u{2069}",
+            "one\u{2029}two",
+            "one\ntwo",
+            "one\u{1C}two",
+            "one\u{85}two",
+        ] {
+            assert!(!is_plain_ltr(line), "{line:?}");
+        }
     }
 }
