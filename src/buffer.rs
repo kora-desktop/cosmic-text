@@ -293,15 +293,17 @@ impl Buffer {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         let instant = std::time::Instant::now();
 
+        // A line keeps its layout when nothing that decides it changed: a new height
+        // leaves every line as it was.
         for line in &mut self.lines {
             if line.shape_opt().is_some() {
-                line.reset_layout();
-                line.layout(
+                let ellipsize = clamp_to_lines(self.ellipsize, line, self.metrics);
+                line.relayout(
                     font_system,
                     self.metrics.font_size,
                     self.width_opt,
                     self.wrap,
-                    clamp_to_lines(self.ellipsize, line, self.metrics),
+                    ellipsize,
                     self.monospace_width,
                     self.tab_width,
                     self.hinting,
