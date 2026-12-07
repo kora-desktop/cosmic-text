@@ -305,8 +305,13 @@ impl Buffer {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         let instant = std::time::Instant::now();
 
-        let text_len: usize = self.lines.iter().map(|line| line.text().len()).sum();
-        let keep_previous = text_len <= MAX_SPARE_LAYOUT_TEXT;
+        let keep_previous = self
+            .lines
+            .iter()
+            .try_fold(MAX_SPARE_LAYOUT_TEXT, |left, line| {
+                left.checked_sub(line.text().len())
+            })
+            .is_some();
 
         // A line keeps its layout when nothing that decides it changed: a new height
         // leaves every line as it was.
