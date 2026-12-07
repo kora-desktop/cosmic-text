@@ -3,6 +3,7 @@ use alloc::{string::String, vec::Vec};
 use core::hash::{Hash, Hasher};
 use core::ops::Range;
 
+use crate::attrs::attrs_hash;
 use crate::{AttrsList, AttrsOwned, HashMap, ShapeGlyph};
 
 /// Key for caching shape runs.
@@ -36,7 +37,7 @@ impl ShapeRunKey {
     fn hash_value(&self) -> u64 {
         hash_parts(
             &self.text,
-            &self.default_attrs,
+            attrs_hash(&self.default_attrs),
             self.attrs_spans
                 .iter()
                 .map(|(range, attrs)| (range.clone(), attrs)),
@@ -77,13 +78,13 @@ fn run_spans<'a>(
 
 fn hash_parts<'a>(
     text: &str,
-    defaults: &AttrsOwned,
+    defaults_hash: u64,
     spans: impl Iterator<Item = (Range<usize>, &'a AttrsOwned)>,
     rtl: bool,
 ) -> u64 {
     let mut hasher = rustc_hash::FxHasher::default();
     text.hash(&mut hasher);
-    defaults.hash(&mut hasher);
+    hasher.write_u64(defaults_hash);
     for (range, attrs) in spans {
         range.hash(&mut hasher);
         attrs.hash(&mut hasher);
@@ -198,7 +199,7 @@ impl ShapeRunCache {
         }
         let hash = hash_parts(
             &line[run.clone()],
-            attrs_list.defaults_owned(),
+            attrs_list.defaults_hash(),
             run_spans(attrs_list, run),
             rtl,
         );
@@ -271,5 +272,33 @@ impl core::fmt::Debug for ShapeRunCache {
             .field("glyphs", &self.glyphs)
             .field("max_glyphs", &self.max_glyphs)
             .finish()
+    }
+}
+
+#[cfg(all(test, feature = "shape-run-cache"))]
+mod tests {
+    use super::*;
+    use crate::{Attrs, Family, Weight};
+
+    #[test]
+    fn a_run_inserted_by_its_key_is_found_by_lookup() {
+        let mut attrs_list = AttrsList::new(&Attrs::new().family(Family::Name("Inter")));
+        attrs_list.add_span(6..9, &Attrs::new().weight(Weight::BOLD));
+        let line = "hello big world";
+        let mut cache = ShapeRunCache::default();
+
+        for run in [0..5, 6..9, 4..12] {
+            cache.insert(
+                ShapeRunKey::new(line, &attrs_list, run.clone(), false),
+                Vec::new(),
+            );
+            assert!(
+                cache.lookup(line, &attrs_list, &run, false).is_some(),
+                "{run:?}"
+            );
+        }
+
+        let other = AttrsList::new(&Attrs::new());
+        assert!(cache.lookup(line, &other, &(0..5), false).is_none());
     }
 }
