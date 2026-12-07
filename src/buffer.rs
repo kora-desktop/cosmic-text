@@ -293,6 +293,14 @@ impl Buffer {
         }
     }
 
+    /// Frees the layout each line keeps from before its last resize, for a buffer that is
+    /// held but not shown.
+    pub fn forget_previous_layouts(&mut self) {
+        self.lines
+            .iter_mut()
+            .for_each(BufferLine::forget_previous_layout);
+    }
+
     fn relayout(&mut self, font_system: &mut FontSystem) {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         let instant = std::time::Instant::now();
