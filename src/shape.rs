@@ -941,6 +941,10 @@ impl ShapeWord {
                 .spans
                 .overlapping(&word_range)
                 .all(|(_, other_attrs)| attrs_start.compatible(&other_attrs.as_attrs()))
+                // Text between the spans has the default attributes.
+                && (attrs_list.spans.is_empty()
+                    || attrs_list.spans.gaps(&word_range).next().is_none()
+                    || attrs_start.compatible(&attrs_list.defaults()))
         } {
             shaping.run(
                 &mut glyphs,
