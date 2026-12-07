@@ -248,6 +248,11 @@ impl BufferLine {
         self.spare_layout = None;
     }
 
+    /// Frees the layout kept from before the last resize.
+    pub(crate) fn forget_previous_layout(&mut self) {
+        self.spare_layout = None;
+    }
+
     /// Shape line, will cache results
     #[allow(clippy::missing_panics_doc)]
     pub fn shape(&mut self, font_system: &mut FontSystem, tab_width: u16) -> &ShapeLine {
@@ -520,6 +525,12 @@ mod tests {
                 .lines
                 .iter()
                 .all(|line| line.spare_layout.is_some() == kept));
+
+            buffer.forget_previous_layouts();
+            assert!(buffer
+                .lines
+                .iter()
+                .all(|line| line.spare_layout.is_none() && line.layout_opt().is_some()));
         }
     }
 }
