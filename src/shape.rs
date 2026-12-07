@@ -345,6 +345,9 @@ fn shape_run(
             scratch, glyphs, &font, line, attrs_list, start_run, end_run, span_rtl,
         )
     };
+    // Sorted to be searched: a long run of characters no font has asks about each of
+    // them once per font.
+    missing.sort_unstable();
 
     //TODO: improve performance!
     while !missing.is_empty() {
@@ -358,7 +361,7 @@ fn shape_run(
         );
         let mut fb_glyphs = Vec::new();
         let scratch = font_iter.shape_caches();
-        let fb_missing = shape_fallback(
+        let mut fb_missing = shape_fallback(
             scratch,
             &mut fb_glyphs,
             &font,
@@ -369,6 +372,8 @@ fn shape_run(
             span_rtl,
         );
 
+        fb_missing.sort_unstable();
+
         // Insert all matching glyphs
         let mut fb_i = 0;
         while fb_i < fb_glyphs.len() {
@@ -376,20 +381,14 @@ fn shape_run(
             let end = fb_glyphs[fb_i].end;
 
             // Skip clusters that are not missing, or where the fallback font is missing
-            if !missing.contains(&start) || fb_missing.contains(&start) {
+            if missing.binary_search(&start).is_err() || fb_missing.binary_search(&start).is_ok() {
                 fb_i += 1;
                 continue;
             }
 
-            let mut missing_i = 0;
-            while missing_i < missing.len() {
-                if missing[missing_i] >= start && missing[missing_i] < end {
-                    // println!("No longer missing {}", missing[missing_i]);
-                    missing.remove(missing_i);
-                } else {
-                    missing_i += 1;
-                }
-            }
+            let found = missing.partition_point(|&i| i < start);
+            let found_end = missing.partition_point(|&i| i < end);
+            missing.drain(found..found_end.max(found));
 
             // Find prior glyphs
             let mut i = glyph_start;
@@ -936,11 +935,12 @@ impl ShapeWord {
 
         if is_simple_ascii && !word.is_empty() && {
             let attrs_start = attrs_list.get_span(word_range.start);
-            attrs_list.spans_iter().all(|(other_range, other_attrs)| {
-                word_range.end <= other_range.start
-                    || other_range.end <= word_range.start
-                    || attrs_start.compatible(&other_attrs.as_attrs())
-            })
+            // Only spans overlapping the word range can split its shaping run,
+            // so check those instead of every span in the line.
+            attrs_list
+                .spans
+                .overlapping(&word_range)
+                .all(|(_, other_attrs)| attrs_start.compatible(&other_attrs.as_attrs()))
         } {
             shaping.run(
                 &mut glyphs,
@@ -1332,12 +1332,11 @@ impl ShapeLine {
         }
     }
 
-    /// Shape a line into a set of spans, using a scratch buffer. If [`unicode_bidi::BidiInfo`]
-    /// detects multiple paragraphs, they will be joined.
+    /// Shape a line into a set of spans, using a scratch buffer.
     ///
-    /// # Panics
-    ///
-    /// Will panic if `line` contains multiple paragraphs that do not have matching direction
+    /// When [`unicode_bidi::BidiInfo`] splits `line` into multiple paragraphs (on
+    /// any `BidiClass::B` separator, e.g. LF, CR, FS, NEL, PS), the whole line is
+    /// laid out in the first paragraph's base direction.
     pub fn new(
         font_system: &mut FontSystem,
         line: &str,
@@ -1353,10 +1352,6 @@ impl ShapeLine {
     /// See [`Self::new`].
     ///
     /// Reuses as much of the pre-existing internal allocations as possible.
-    ///
-    /// # Panics
-    ///
-    /// Will panic if `line` contains multiple paragraphs that do not have matching direction
     pub fn build(
         &mut self,
         font_system: &mut FontSystem,
@@ -1372,21 +1367,26 @@ impl ShapeLine {
         cached_spans.clear();
         cached_spans.extend(spans.drain(..).rev());
 
-        let bidi = unicode_bidi::BidiInfo::new(line, None);
-        let rtl = if bidi.paragraphs.is_empty() {
-            false
-        } else {
-            bidi.paragraphs[0].level.is_rtl()
-        };
+        let mut bidi = unicode_bidi::BidiInfo::new(line, None);
+        let base_level = bidi
+            .paragraphs
+            .first()
+            .map_or_else(unicode_bidi::Level::ltr, |para| para.level);
+        if bidi.paragraphs.iter().any(|para| para.level != base_level) {
+            // A line has one direction, so resolve every paragraph in the first one's.
+            bidi = unicode_bidi::BidiInfo::new(line, Some(base_level));
+        }
+        let rtl = base_level.is_rtl();
 
         log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
 
-        for para_info in &bidi.paragraphs {
-            let line_rtl = para_info.level.is_rtl();
-            assert_eq!(line_rtl, rtl);
+        // The paragraphs share one base level, so the first one's levels hold for all.
+        let levels = bidi.paragraphs.first().map_or_else(Vec::new, |para| {
+            Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para))
+        });
 
+        for para_info in &bidi.paragraphs {
             let line_range = para_info.range.clone();
-            let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para_info));
 
             // Find consecutive level runs. We use this to create Spans.
             // Each span is a set of characters with equal levels.
@@ -1408,7 +1408,7 @@ impl ShapeLine {
                         line,
                         attrs_list,
                         start..i,
-                        line_rtl,
+                        rtl,
                         run_level,
                         shaping,
                     );
@@ -1423,7 +1423,7 @@ impl ShapeLine {
                 line,
                 attrs_list,
                 start..line_range.end,
-                line_rtl,
+                rtl,
                 run_level,
                 shaping,
             );
