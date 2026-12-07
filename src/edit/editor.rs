@@ -436,11 +436,22 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
             let mut text = String::new();
             let mut last_ending: Option<LineEnding> = None;
             for line in change_lines {
-                if let Some(ending) = last_ending {
-                    text.push_str(ending.as_str());
+                let mut ending = line.ending();
+                if let Some(last_ending) = last_ending {
+                    text.push_str(last_ending.as_str());
+                    // Across an empty line, "\n" and "\r" would read back as one line ending
+                    if line.text().is_empty()
+                        && matches!(
+                            (last_ending, ending),
+                            (LineEnding::Lf, LineEnding::Cr | LineEnding::CrLf)
+                                | (LineEnding::Cr, LineEnding::Lf | LineEnding::LfCr)
+                        )
+                    {
+                        ending = last_ending;
+                    }
                 }
                 text.push_str(line.text());
-                last_ending = Some(line.ending());
+                last_ending = Some(ending);
             }
 
             ChangeItem {
@@ -640,6 +651,9 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                 return false;
             }
         }
+
+        // The selection points into the text from before the change
+        self.set_selection(Selection::None);
 
         for item in &change.items {
             //TODO: edit cursor if needed?
