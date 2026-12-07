@@ -18,6 +18,11 @@ pub struct BufferLine {
     align: Option<Align>,
     shape_opt: Cached<ShapeLine>,
     layout_opt: Cached<Vec<LayoutLine>>,
+    /// What `layout_opt` was laid out for, while it is used.
+    layout_key: Option<LayoutKey>,
+    /// The layout before the current one, kept so a line laid out at one width, then
+    /// another, then the first again (as a measure and then a draw do) is not broken again.
+    spare_layout: Option<(LayoutKey, Vec<LayoutLine>)>,
     shaping: Shaping,
     metadata: Option<usize>,
     wrap_breaks: Vec<usize>,
@@ -40,6 +45,8 @@ impl BufferLine {
             align: None,
             shape_opt: Cached::Empty,
             layout_opt: Cached::Empty,
+            layout_key: None,
+            spare_layout: None,
             shaping,
             metadata: None,
             wrap_breaks: Vec::new(),
@@ -61,7 +68,7 @@ impl BufferLine {
         self.attrs_list = attrs_list;
         self.align = None;
         self.shape_opt.set_unused();
-        self.layout_opt.set_unused();
+        self.reset_layout();
         self.shaping = shaping;
         self.metadata = None;
         self.wrap_breaks.clear();
@@ -245,6 +252,13 @@ impl BufferLine {
     /// Reset only layout cache
     pub fn reset_layout(&mut self) {
         self.layout_opt.set_unused();
+        self.layout_key = None;
+        self.spare_layout = None;
+    }
+
+    /// Frees the layout kept from before the last resize.
+    pub(crate) fn forget_previous_layout(&mut self) {
+        self.spare_layout = None;
     }
 
     /// Shape line, will cache results
@@ -263,7 +277,7 @@ impl BufferLine {
                 tab_width,
             );
             self.shape_opt.set_used(line);
-            self.layout_opt.set_unused();
+            self.reset_layout();
         }
         self.shape_opt.get().expect("shape not found")
     }
@@ -287,30 +301,111 @@ impl BufferLine {
         hinting: Hinting,
     ) -> &[LayoutLine] {
         if self.layout_opt.is_unused() {
-            let align = self.align;
-            let mut layout = self
-                .layout_opt
-                .take_unused()
-                .unwrap_or_else(|| Vec::with_capacity(1));
-            // Out of `self` while `shape` borrows it.
-            let breaks = mem::take(&mut self.wrap_breaks);
-            let shape = self.shape(font_system, tab_width);
-            shape.layout_to_buffer_with_breaks(
-                &mut font_system.shape_buffer,
+            let key = LayoutKey::new(
                 font_size,
                 width_opt,
                 wrap,
                 ellipsize,
-                align,
-                &mut layout,
+                self.align,
                 match_mono_width,
+                tab_width,
                 hinting,
-                &breaks,
             );
-            self.wrap_breaks = breaks;
-            self.layout_opt.set_used(layout);
+            let layout = self
+                .layout_opt
+                .take_unused()
+                .unwrap_or_else(|| Vec::with_capacity(1));
+            self.lay_out(font_system, key, layout);
         }
         self.layout_opt.get().expect("layout not found")
+    }
+
+    /// Lays the line out again for these settings, unless its layout, or the one
+    /// before it, was made for the same ones. Returns true if the layout changed.
+    ///
+    /// Only the width, wrap, ellipsis, alignment, font size, monospace width, tab
+    /// width and hinting decide a layout, so a buffer that changes anything else, such
+    /// as its height, keeps the lines it has. `keep_previous` holds on to the layout
+    /// being replaced, about as much memory again.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn relayout(
+        &mut self,
+        font_system: &mut FontSystem,
+        font_size: f32,
+        width_opt: Option<f32>,
+        wrap: Wrap,
+        ellipsize: Ellipsize,
+        match_mono_width: Option<f32>,
+        tab_width: u16,
+        hinting: Hinting,
+        keep_previous: bool,
+    ) -> bool {
+        let key = LayoutKey::new(
+            font_size,
+            width_opt,
+            wrap,
+            ellipsize,
+            self.align,
+            match_mono_width,
+            tab_width,
+            hinting,
+        );
+
+        if self.layout_opt.is_used() && self.layout_key == Some(key) {
+            return false;
+        }
+
+        let current = self.layout_key.take().zip(self.layout_opt.take_used());
+        let mut free = self.layout_opt.take_unused();
+
+        if let Some((spare_key, spare)) = self.spare_layout.take() {
+            if spare_key == key {
+                self.layout_opt.set_used(spare);
+                self.layout_key = Some(key);
+                self.spare_layout = current.filter(|_| keep_previous);
+                return true;
+            }
+            free = Some(spare);
+        }
+
+        if keep_previous {
+            self.spare_layout = current;
+        } else if let Some((_, layout)) = current {
+            free = Some(layout);
+        }
+        self.lay_out(
+            font_system,
+            key,
+            free.unwrap_or_else(|| Vec::with_capacity(1)),
+        );
+
+        true
+    }
+
+    fn lay_out(
+        &mut self,
+        font_system: &mut FontSystem,
+        key: LayoutKey,
+        mut layout: Vec<LayoutLine>,
+    ) {
+        // Out of `self` while `shape` borrows it.
+        let breaks = mem::take(&mut self.wrap_breaks);
+        let shape = self.shape(font_system, key.tab_width);
+        shape.layout_to_buffer_with_breaks(
+            &mut font_system.shape_buffer,
+            f32::from_bits(key.font_size),
+            key.width_opt.map(f32::from_bits),
+            key.wrap,
+            key.ellipsize,
+            key.align,
+            &mut layout,
+            key.match_mono_width.map(f32::from_bits),
+            key.hinting,
+            &breaks,
+        );
+        self.wrap_breaks = breaks;
+        self.layout_opt.set_used(layout);
+        self.layout_key = Some(key);
     }
 
     /// Get line layout cache
@@ -340,6 +435,8 @@ impl BufferLine {
             align: None,
             shape_opt: Cached::Empty,
             layout_opt: Cached::Empty,
+            layout_key: None,
+            spare_layout: None,
             shaping: Shaping::Advanced,
             metadata: None,
             wrap_breaks: Vec::new(),
@@ -360,5 +457,88 @@ impl BufferLine {
         let mut text = mem::take(&mut self.text);
         text.clear();
         text
+    }
+}
+
+/// The settings a line's layout was made for, compared by their bits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LayoutKey {
+    font_size: u32,
+    width_opt: Option<u32>,
+    wrap: Wrap,
+    ellipsize: Ellipsize,
+    align: Option<Align>,
+    match_mono_width: Option<u32>,
+    tab_width: u16,
+    hinting: Hinting,
+}
+
+impl LayoutKey {
+    const fn new(
+        font_size: f32,
+        width_opt: Option<f32>,
+        wrap: Wrap,
+        ellipsize: Ellipsize,
+        align: Option<Align>,
+        match_mono_width: Option<f32>,
+        tab_width: u16,
+        hinting: Hinting,
+    ) -> Self {
+        Self {
+            font_size: font_size.to_bits(),
+            width_opt: match width_opt {
+                Some(width) => Some(width.to_bits()),
+                None => None,
+            },
+            wrap,
+            ellipsize,
+            align,
+            match_mono_width: match match_mono_width {
+                Some(width) => Some(width.to_bits()),
+                None => None,
+            },
+            tab_width,
+            hinting,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use crate::buffer::MAX_SPARE_LAYOUT_TEXT;
+    use crate::{fontdb, Attrs, Buffer, FontSystem, Metrics, Shaping};
+
+    #[test]
+    fn only_a_short_buffer_keeps_the_layouts_it_replaces() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(std::fs::read("fonts/Inter-Regular.ttf").unwrap());
+        let mut font_system = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let line = "words to wrap\n";
+        for (len, kept) in [
+            (MAX_SPARE_LAYOUT_TEXT, true),
+            (MAX_SPARE_LAYOUT_TEXT * 2, false),
+        ] {
+            let mut buffer = Buffer::new(&mut font_system, Metrics::new(16.0, 20.0));
+            buffer.set_size(&mut font_system, Some(200.0), None);
+            buffer.set_text(
+                &mut font_system,
+                &line.repeat(len / line.len()),
+                &Attrs::new(),
+                Shaping::Advanced,
+                None,
+            );
+            buffer.set_size(&mut font_system, Some(50.0), None);
+            buffer.set_size(&mut font_system, Some(60.0), None);
+            assert!(buffer
+                .lines
+                .iter()
+                .all(|line| line.spare_layout.is_some() == kept));
+
+            buffer.forget_previous_layouts();
+            assert!(buffer
+                .lines
+                .iter()
+                .all(|line| line.spare_layout.is_none() && line.layout_opt().is_some()));
+        }
     }
 }
