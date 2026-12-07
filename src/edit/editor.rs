@@ -909,9 +909,16 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                         Cursor::new(line_i, after_whitespace),
                     );
 
+                    // A position inside the deleted indent moves to its start.
+                    let unindented = |index: usize| {
+                        index
+                            .saturating_sub(after_whitespace - last_indent)
+                            .max(last_indent)
+                    };
+
                     // Adjust cursor
                     if self.cursor.line == line_i && self.cursor.index > last_indent {
-                        self.cursor.index -= after_whitespace - last_indent;
+                        self.cursor.index = unindented(self.cursor.index);
                     }
 
                     // Adjust selection
@@ -921,7 +928,7 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                         | Selection::Line(ref mut select)
                         | Selection::Word(ref mut select) => {
                             if select.line == line_i && select.index > last_indent {
-                                select.index -= after_whitespace - last_indent;
+                                select.index = unindented(select.index);
                             }
                         }
                     }
