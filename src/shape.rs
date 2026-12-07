@@ -1368,18 +1368,26 @@ impl ShapeLine {
         cached_spans.clear();
         cached_spans.extend(spans.drain(..).rev());
 
-        let bidi = unicode_bidi::BidiInfo::new(line, None);
-        let rtl = if bidi.paragraphs.is_empty() {
-            false
-        } else {
-            bidi.paragraphs[0].level.is_rtl()
-        };
+        let mut bidi = unicode_bidi::BidiInfo::new(line, None);
+        let base_level = bidi
+            .paragraphs
+            .first()
+            .map_or_else(unicode_bidi::Level::ltr, |para| para.level);
+        if bidi.paragraphs.iter().any(|para| para.level != base_level) {
+            // A line has one direction, so resolve every paragraph in the first one's.
+            bidi = unicode_bidi::BidiInfo::new(line, Some(base_level));
+        }
+        let rtl = base_level.is_rtl();
 
         log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
 
+        // The paragraphs share one base level, so the first one's levels hold for all.
+        let levels = bidi.paragraphs.first().map_or_else(Vec::new, |para| {
+            Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para))
+        });
+
         for para_info in &bidi.paragraphs {
             let line_range = para_info.range.clone();
-            let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para_info));
 
             // Find consecutive level runs. We use this to create Spans.
             // Each span is a set of characters with equal levels.
