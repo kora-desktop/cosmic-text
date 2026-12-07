@@ -126,16 +126,24 @@ impl BufferLine {
 
     /// Set attributes list
     ///
-    /// Will reset shape and layout if it differs from current attributes list.
+    /// Will reset shape and layout if it differs from current attributes list. When
+    /// only paint differs (color, metadata, decorations, background), the shaped
+    /// glyphs are repainted in place and only the layout is reset.
     /// Returns true if the line was reset
     pub fn set_attrs_list(&mut self, attrs_list: AttrsList) -> bool {
-        if attrs_list != self.attrs_list {
-            self.attrs_list = attrs_list;
-            self.reset_shaping();
-            true
-        } else {
-            false
+        if attrs_list == self.attrs_list {
+            return false;
         }
+        let paint_only = self.attrs_list.shapes_like(&attrs_list);
+        self.attrs_list = attrs_list;
+        match self.shape_opt.get_mut() {
+            Some(shape) if paint_only => {
+                shape.repaint(&self.attrs_list);
+                self.reset_layout();
+            }
+            _ => self.reset_shaping(),
+        }
+        true
     }
 
     /// Get the Text alignment
