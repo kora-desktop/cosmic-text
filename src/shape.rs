@@ -345,6 +345,9 @@ fn shape_run(
             scratch, glyphs, &font, line, attrs_list, start_run, end_run, span_rtl,
         )
     };
+    // Sorted to be searched: a long run of characters no font has asks about each of
+    // them once per font.
+    missing.sort_unstable();
 
     //TODO: improve performance!
     while !missing.is_empty() {
@@ -358,7 +361,7 @@ fn shape_run(
         );
         let mut fb_glyphs = Vec::new();
         let scratch = font_iter.shape_caches();
-        let fb_missing = shape_fallback(
+        let mut fb_missing = shape_fallback(
             scratch,
             &mut fb_glyphs,
             &font,
@@ -369,6 +372,8 @@ fn shape_run(
             span_rtl,
         );
 
+        fb_missing.sort_unstable();
+
         // Insert all matching glyphs
         let mut fb_i = 0;
         while fb_i < fb_glyphs.len() {
@@ -376,20 +381,14 @@ fn shape_run(
             let end = fb_glyphs[fb_i].end;
 
             // Skip clusters that are not missing, or where the fallback font is missing
-            if !missing.contains(&start) || fb_missing.contains(&start) {
+            if missing.binary_search(&start).is_err() || fb_missing.binary_search(&start).is_ok() {
                 fb_i += 1;
                 continue;
             }
 
-            let mut missing_i = 0;
-            while missing_i < missing.len() {
-                if missing[missing_i] >= start && missing[missing_i] < end {
-                    // println!("No longer missing {}", missing[missing_i]);
-                    missing.remove(missing_i);
-                } else {
-                    missing_i += 1;
-                }
-            }
+            let found = missing.partition_point(|&i| i < start);
+            let found_end = missing.partition_point(|&i| i < end);
+            missing.drain(found..found_end.max(found));
 
             // Find prior glyphs
             let mut i = glyph_start;
