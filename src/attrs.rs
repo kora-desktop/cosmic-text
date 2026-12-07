@@ -540,6 +540,7 @@ impl AttrsList {
     }
 
     /// The hash of the default attributes, as `attrs_hash` gives it.
+    #[cfg(feature = "shape-run-cache")]
     pub(crate) const fn defaults_hash(&self) -> u64 {
         self.defaults_hash
     }
