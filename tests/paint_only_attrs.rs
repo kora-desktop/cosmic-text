@@ -1,8 +1,9 @@
 // Changing only paint attributes (color, decorations, background) must not reshape a
 // line, and must lay it out exactly as shaping it afresh with those attributes would.
 use cosmic_text::{
-    fontdb::Database, Attrs, AttrsList, Buffer, BufferLine, Color, Decoration, Family, FontSystem,
-    LineEnding, Metrics, Shaping, Weight,
+    fontdb::Database, Attrs, AttrsList, Buffer, BufferLine, CacheKeyFlags, Color, Decoration,
+    Family, FeatureTag, FontFeatures, FontSystem, LineEnding, Metrics, Shaping, Stretch, Style,
+    Weight,
 };
 use std::path::PathBuf;
 
@@ -70,15 +71,34 @@ fn paint_change_repaints_without_reshaping() {
 #[test]
 fn shaping_change_reshapes() {
     let mut font_system = font_system();
-    let mut buffer = buffer(&mut font_system, &painted());
-    let mut bold = painted();
-    bold.add_span(0..5, &base().weight(Weight::BOLD));
-    assert!(buffer.lines[0].set_attrs_list(bold));
-    assert!(buffer.lines[0].shape_opt().is_none());
+    let mut features = FontFeatures::new();
+    features.enable(FeatureTag::SMALL_CAPS);
+    for (name, attrs) in [
+        ("family", base().family(Family::Name("Fira Mono"))),
+        ("stretch", base().stretch(Stretch::Condensed)),
+        ("style", base().style(Style::Italic)),
+        ("weight", base().weight(Weight::BOLD)),
+        ("flags", base().cache_key_flags(CacheKeyFlags::FAKE_ITALIC)),
+        ("metrics", base().metrics(Metrics::new(20.0, 24.0))),
+        ("letter spacing", base().letter_spacing(0.1)),
+        ("features", base().font_features(features)),
+    ] {
+        let mut in_span = painted();
+        in_span.add_span(0..5, &attrs);
+        let mut in_defaults = AttrsList::new(&attrs);
+        for (range, span) in painted().spans_iter() {
+            in_defaults.add_span(range.clone(), &span.as_attrs());
+        }
+        for changed in [in_span, in_defaults] {
+            let mut buffer = buffer(&mut font_system, &painted());
+            assert!(buffer.lines[0].shape_opt().is_some());
+            assert!(buffer.lines[0].set_attrs_list(changed.clone()), "{name}");
+            assert!(buffer.lines[0].shape_opt().is_none(), "{name}");
 
-    let mut spaced = painted();
-    spaced.add_span(0..5, &base().letter_spacing(0.1));
-    buffer.shape_until_scroll(&mut font_system, false);
-    assert!(buffer.lines[0].set_attrs_list(spaced));
-    assert!(buffer.lines[0].shape_opt().is_none());
+            // And back again.
+            buffer.shape_until_scroll(&mut font_system, false);
+            assert!(buffer.lines[0].set_attrs_list(painted()), "{name}");
+            assert!(buffer.lines[0].shape_opt().is_none(), "{name}");
+        }
+    }
 }
