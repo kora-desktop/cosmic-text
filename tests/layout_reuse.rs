@@ -1,6 +1,6 @@
 use cosmic_text::{
-    fontdb, Attrs, Buffer, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, LayoutLine,
-    Metrics, Shaping, Wrap,
+    fontdb, Align, Attrs, AttrsList, Buffer, Color, Ellipsize, EllipsizeHeightLimit, Family,
+    FontSystem, LayoutLine, Metrics, Shaping, Wrap,
 };
 
 const TEXT: &str = "The quick brown fox jumps over the lazy dog, then naps in the warm sun \
@@ -49,25 +49,86 @@ fn same(a: &[Vec<LayoutLine>], b: &[Vec<LayoutLine>]) -> bool {
         })
 }
 
+/// Where each line's layout is held, which tells whether it was made again.
+fn places(buffer: &Buffer) -> Vec<*const LayoutLine> {
+    buffer
+        .lines
+        .iter()
+        .map(|line| line.layout_opt().unwrap().as_ptr())
+        .collect()
+}
+
 #[test]
-fn a_new_height_keeps_every_line_laid_out() {
+fn a_new_height_or_the_last_width_keeps_every_line_laid_out() {
     let mut font_system = font_system();
     let mut buffer = buffer(&mut font_system, 200.0);
-    let before: Vec<_> = buffer
-        .lines
-        .iter()
-        .map(|line| line.layout_opt().unwrap().as_ptr())
-        .collect();
+    let wide = places(&buffer);
 
-    buffer.set_size(&mut font_system, Some(200.0), Some(37.0));
-    buffer.set_size(&mut font_system, Some(200.0), Some(400.0));
+    buffer.set_size(&mut font_system, Some(120.0), None);
+    let narrow = places(&buffer);
+    for (wide, narrow) in wide.iter().zip(&narrow) {
+        assert_ne!(wide, narrow);
+    }
 
-    let after: Vec<_> = buffer
-        .lines
-        .iter()
-        .map(|line| line.layout_opt().unwrap().as_ptr())
-        .collect();
-    assert_eq!(before, after);
+    for height in [Some(37.0), Some(400.0), None] {
+        buffer.set_size(&mut font_system, Some(120.0), height);
+        assert_eq!(places(&buffer), narrow);
+    }
+
+    buffer.set_size(&mut font_system, Some(200.0), None);
+    assert_eq!(places(&buffer), wide);
+}
+
+#[test]
+fn an_edited_line_drops_the_layout_it_kept() {
+    let attrs = Attrs::new().family(Family::Name("Inter"));
+    let red = attrs.clone().color(Color::rgb(0xff, 0, 0));
+    let spaced = attrs.clone().letter_spacing(0.2);
+    type Edit<'a> = &'a dyn Fn(&mut Buffer, &mut FontSystem);
+    let edits: [(&str, Edit); 6] = [
+        ("wrap breaks", &|buffer, _| {
+            assert!(buffer.lines[0].set_wrap_breaks(vec![10]));
+        }),
+        ("text", &|buffer, font_system| {
+            buffer.set_text(
+                font_system,
+                "Other words, as long as the line they take the place of.",
+                &attrs,
+                Shaping::Advanced,
+                None,
+            );
+        }),
+        ("color", &|buffer, _| {
+            assert!(buffer.lines[0].set_attrs_list(AttrsList::new(&red)));
+        }),
+        ("letter spacing", &|buffer, _| {
+            assert!(buffer.lines[0].set_attrs_list(AttrsList::new(&spaced)));
+        }),
+        ("alignment", &|buffer, _| {
+            assert!(buffer.lines[0].set_align(Some(Align::Right)));
+        }),
+        ("font size", &|buffer, font_system| {
+            buffer.set_metrics(font_system, Metrics::new(20.0, 20.0));
+        }),
+    ];
+
+    for (name, edit) in edits {
+        let mut font_system = font_system();
+        let mut fresh = buffer(&mut font_system, 200.0);
+        edit(&mut fresh, &mut font_system);
+        fresh.shape_until_scroll(&mut font_system, false);
+
+        let mut edited = buffer(&mut font_system, 200.0);
+        let unedited = format!("{:?}", layouts(&edited));
+        edited.set_size(&mut font_system, Some(120.0), None);
+        edit(&mut edited, &mut font_system);
+        edited.shape_until_scroll(&mut font_system, false);
+        edited.set_size(&mut font_system, Some(200.0), None);
+
+        let edited = format!("{:?}", layouts(&edited));
+        assert_ne!(edited, unedited, "{name}");
+        assert_eq!(edited, format!("{:?}", layouts(&fresh)), "{name}");
+    }
 }
 
 #[test]

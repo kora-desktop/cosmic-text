@@ -202,6 +202,10 @@ impl fmt::Display for Metrics {
     }
 }
 
+/// The most text, in bytes, a [`Buffer`] may hold for its lines to each keep the layout
+/// they had before, which is dear for a whole document and no use while one is resized.
+pub(crate) const MAX_SPARE_LAYOUT_TEXT: usize = 64 * 1024;
+
 /// A buffer of text that is shaped and laid out
 #[derive(Debug)]
 pub struct Buffer {
@@ -293,6 +297,9 @@ impl Buffer {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         let instant = std::time::Instant::now();
 
+        let text_len: usize = self.lines.iter().map(|line| line.text().len()).sum();
+        let keep_previous = text_len <= MAX_SPARE_LAYOUT_TEXT;
+
         // A line keeps its layout when nothing that decides it changed: a new height
         // leaves every line as it was.
         for line in &mut self.lines {
@@ -307,6 +314,7 @@ impl Buffer {
                     self.monospace_width,
                     self.tab_width,
                     self.hinting,
+                    keep_previous,
                 );
             }
         }

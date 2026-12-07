@@ -312,8 +312,10 @@ impl BufferLine {
     ///
     /// Only the width, wrap, ellipsis, alignment, font size, monospace width, tab
     /// width and hinting decide a layout, so a buffer that changes anything else, such
-    /// as its height, keeps the lines it has.
-    pub fn relayout(
+    /// as its height, keeps the lines it has. `keep_previous` holds on to the layout
+    /// being replaced, about as much memory again.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn relayout(
         &mut self,
         font_system: &mut FontSystem,
         font_size: f32,
@@ -323,6 +325,7 @@ impl BufferLine {
         match_mono_width: Option<f32>,
         tab_width: u16,
         hinting: Hinting,
+        keep_previous: bool,
     ) -> bool {
         let key = LayoutKey::new(
             font_size,
@@ -340,28 +343,28 @@ impl BufferLine {
         }
 
         let current = self.layout_key.take().zip(self.layout_opt.take_used());
+        let mut free = self.layout_opt.take_unused();
 
-        match self.spare_layout.take() {
-            Some((spare_key, spare)) if spare_key == key => {
+        if let Some((spare_key, spare)) = self.spare_layout.take() {
+            if spare_key == key {
                 self.layout_opt.set_used(spare);
                 self.layout_key = Some(key);
-                self.spare_layout = current;
+                self.spare_layout = current.filter(|_| keep_previous);
                 return true;
             }
-            // The current layout becomes the spare, and the old spare's allocation
-            // holds the new layout.
-            Some((_, spare)) if current.is_some() => self.layout_opt = Cached::Unused(spare),
-            spare => self.spare_layout = spare,
+            free = Some(spare);
         }
 
-        let layout = self
-            .layout_opt
-            .take_unused()
-            .unwrap_or_else(|| Vec::with_capacity(1));
-        if current.is_some() {
+        if keep_previous {
             self.spare_layout = current;
+        } else if let Some((_, layout)) = current {
+            free = Some(layout);
         }
-        self.lay_out(font_system, key, layout);
+        self.lay_out(
+            font_system,
+            key,
+            free.unwrap_or_else(|| Vec::with_capacity(1)),
+        );
 
         true
     }
@@ -483,6 +486,40 @@ impl LayoutKey {
             },
             tab_width,
             hinting,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use crate::buffer::MAX_SPARE_LAYOUT_TEXT;
+    use crate::{fontdb, Attrs, Buffer, FontSystem, Metrics, Shaping};
+
+    #[test]
+    fn only_a_short_buffer_keeps_the_layouts_it_replaces() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(std::fs::read("fonts/Inter-Regular.ttf").unwrap());
+        let mut font_system = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let line = "words to wrap\n";
+        for (len, kept) in [
+            (MAX_SPARE_LAYOUT_TEXT, true),
+            (MAX_SPARE_LAYOUT_TEXT * 2, false),
+        ] {
+            let mut buffer = Buffer::new(&mut font_system, Metrics::new(16.0, 20.0));
+            buffer.set_size(&mut font_system, Some(200.0), None);
+            buffer.set_text(
+                &mut font_system,
+                &line.repeat(len / line.len()),
+                &Attrs::new(),
+                Shaping::Advanced,
+                None,
+            );
+            buffer.set_size(&mut font_system, Some(50.0), None);
+            buffer.set_size(&mut font_system, Some(60.0), None);
+            assert!(buffer
+                .lines
+                .iter()
+                .all(|line| line.spare_layout.is_some() == kept));
         }
     }
 }
