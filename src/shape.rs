@@ -5,8 +5,8 @@
 use crate::fallback::FontFallbackIter;
 use crate::{
     math, Align, Attrs, AttrsList, CacheKeyFlags, Color, Decoration, Ellipsize,
-    EllipsizeHeightLimit, Font, FontFeatures, FontSystem, Hinting, LayoutGlyph, LayoutLine,
-    Metrics, Wrap,
+    EllipsizeHeightLimit, FeatureTag, Font, FontFeatures, FontSystem, Hinting, LayoutGlyph,
+    LayoutLine, Metrics, Wrap,
 };
 #[cfg(not(feature = "std"))]
 use alloc::{format, vec, vec::Vec};
@@ -1114,6 +1114,8 @@ impl ShapeSpan {
             cached_words.extend(words.drain(..).rev());
         }
 
+        // Where each word and each white space between them is, and whether it is blank.
+        let mut pieces: Vec<(Range<usize>, bool)> = Vec::new();
         let mut start_word = 0;
         for (end_lb, _) in unicode_linebreak::linebreaks(span) {
             // Check if this break opportunity splits a likely ligature (e.g. "|>" or "!=")
@@ -1196,36 +1198,51 @@ impl ShapeSpan {
                 }
             }
             if start_word < start_lb {
-                let mut word = cached_words.pop().unwrap_or_else(ShapeWord::empty);
-                word.build(
-                    font_system,
-                    line,
-                    attrs_list,
-                    (span_range.start + start_word)..(span_range.start + start_lb),
-                    level,
-                    false,
-                    shaping,
-                );
-                words.push(word);
+                let start = span_range.start;
+                pieces.push(((start + start_word)..(start + start_lb), false));
             }
             if start_lb < end_lb {
                 for (i, c) in span[start_lb..end_lb].char_indices() {
                     // assert!(c.is_whitespace());
-                    let mut word = cached_words.pop().unwrap_or_else(ShapeWord::empty);
-                    word.build(
-                        font_system,
-                        line,
-                        attrs_list,
-                        (span_range.start + start_lb + i)
-                            ..(span_range.start + start_lb + i + c.len_utf8()),
-                        level,
-                        true,
-                        shaping,
-                    );
-                    words.push(word);
+                    let at = span_range.start + start_lb + i;
+                    pieces.push((at..(at + c.len_utf8()), true));
                 }
             }
             start_word = end_lb;
+        }
+
+        let mut at = 0;
+        while at < pieces.len() {
+            let (range, blank) = pieces[at].clone();
+            // Words with no white space between them, shaped together when they kern
+            // across where a line may break.
+            let mut end = at + 1;
+            if !blank && !level.is_rtl() && kerns_across(attrs_list, &range) {
+                while pieces.get(end).is_some_and(|(_, blank)| !blank) {
+                    end += 1;
+                }
+            }
+            let mut word = cached_words.pop().unwrap_or_else(ShapeWord::empty);
+            let joined = range.start..pieces[end - 1].0.end;
+            word.build(font_system, line, attrs_list, joined, level, blank, shaping);
+            // Back into the words a line may break between, keeping the glyphs as shaped.
+            let mut tails = Vec::new();
+            for (piece, _) in pieces[at + 1..end].iter().rev() {
+                let cut = word
+                    .glyphs
+                    .partition_point(|glyph| glyph.start < piece.start);
+                if cut == 0 || cut == word.glyphs.len() {
+                    continue;
+                }
+                let mut tail = cached_words.pop().unwrap_or_else(ShapeWord::empty);
+                tail.blank = false;
+                tail.glyphs.clear();
+                tail.glyphs.extend(word.glyphs.drain(cut..));
+                tails.push(tail);
+            }
+            words.push(word);
+            words.extend(tails.into_iter().rev());
+            at = end;
         }
 
         // Reverse glyphs in RTL lines
@@ -1246,6 +1263,17 @@ impl ShapeSpan {
         // Cache buffer for future reuse.
         font_system.shape_buffer.words = cached_words;
     }
+}
+
+/// Whether the text at `range` asks for kerning outright, which then reaches across the places
+/// a line may break between words, as in a browser.
+fn kerns_across(attrs_list: &AttrsList, range: &Range<usize>) -> bool {
+    let attrs = attrs_list.get_span(range.start);
+    attrs
+        .font_features
+        .features
+        .iter()
+        .any(|feature| feature.tag == FeatureTag::KERNING && feature.value == 1)
 }
 
 /// How far past its width a line may run and still fit: one Blink `LayoutUnit`, as
