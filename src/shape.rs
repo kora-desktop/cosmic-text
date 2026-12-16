@@ -298,7 +298,7 @@ fn shape_run(
         }
     }
 
-    log::trace!("      Run {:?}: '{}'", &scripts, &line[start_run..end_run],);
+    log::trace!("      Run {:?}: '{}'", scripts, &line[start_run..end_run]);
 
     let attrs = attrs_list.get_span(start_run);
 
@@ -3286,7 +3286,7 @@ mod tests {
         // Each accepted char between digits and neutrals, in strings of 256 chars.
         let mut line = String::new();
         let mut count = 0;
-        for c in (0..=0x10FFFF).filter_map(char::from_u32) {
+        for c in (0..=0x0010_FFFF).filter_map(char::from_u32) {
             let mut buf = [0; 4];
             if !is_plain_ltr(c.encode_utf8(&mut buf)) {
                 continue;
