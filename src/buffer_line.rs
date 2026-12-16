@@ -509,6 +509,7 @@ mod tests {
     use crate::{fontdb, Attrs, Buffer, FontSystem, Metrics, Shaping};
 
     #[test]
+    #[allow(clippy::unwrap_used)]
     fn only_a_short_buffer_keeps_the_layouts_it_replaces() {
         let mut db = fontdb::Database::new();
         db.load_font_data(std::fs::read("fonts/Inter-Regular.ttf").unwrap());

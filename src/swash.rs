@@ -263,6 +263,7 @@ impl SwashCache {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod test {
     use super::*;
     use swash::{FontRef, Setting, Tag};
