@@ -112,3 +112,30 @@ fn undo_puts_back_every_line_of_mixed_line_endings() {
     check(&mut editor, font_system);
     assert_eq!(lines(&editor), ["one", "", "two"]);
 }
+
+#[test]
+fn tells_what_undo_and_redo_have_left() {
+    let mut font_system = font_system();
+    let mut editor = editor(&mut font_system, "one");
+    let font_system = &mut font_system;
+    let left = |editor: &Editor| (editor.can_undo(), editor.can_redo());
+    assert_eq!(left(&editor), (false, false));
+
+    // Nothing to delete before the first letter.
+    editor.action(font_system, Action::Backspace);
+    assert_eq!(left(&editor), (false, false));
+
+    editor.action(font_system, Action::Insert('a'));
+    editor.action(font_system, Action::Paste("bc".into()));
+    assert_eq!(left(&editor), (true, false));
+    editor.action(font_system, Action::Undo);
+    assert_eq!(left(&editor), (true, true));
+    editor.action(font_system, Action::Undo);
+    assert_eq!(left(&editor), (false, true));
+    assert_eq!(lines(&editor), ["one"]);
+
+    editor.action(font_system, Action::Redo);
+    assert_eq!(left(&editor), (true, true));
+    editor.action(font_system, Action::Insert('d'));
+    assert_eq!(left(&editor), (true, false));
+}
