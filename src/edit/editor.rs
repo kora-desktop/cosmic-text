@@ -206,6 +206,16 @@ impl<'buffer> Editor<'buffer> {
         });
     }
 
+    /// Whether [`Action::Undo`] has a change to take back.
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty() || self.pending_change.is_some()
+    }
+
+    /// Whether [`Action::Redo`] has a change to bring back.
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
     /// Commit pending change to undo stack (called when edit type changes or on undo/redo)
     fn commit_pending(&mut self) {
         if let Some(change) = self.pending_change.take() {
