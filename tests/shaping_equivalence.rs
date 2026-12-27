@@ -9,7 +9,7 @@ use cosmic_text::{
     ShapeLine, Shaping, Weight, Wrap,
 };
 
-/// The apps' faces, and Open Sans, which kerns with a legacy `kern` table.
+/// The faces our apps use, and Open Sans, which kerns with a legacy `kern` table.
 const FONTS: &[(&str, &[u8])] = &[
     ("Geist", include_bytes!("fonts/Geist-Regular.ttf")),
     ("Inter", include_bytes!("fonts/Inter-Regular.ttf")),
